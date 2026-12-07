@@ -11,23 +11,20 @@
 
 import math
 import sys
+from typing import Iterable
+
 import numpy as np
-from typing import Iterable, Optional
-
 import torch
-
-from timm.data import Mixup
-from timm.utils import accuracy
 
 import util.misc as misc
 import util.lr_sched as lr_sched
 
-from util.utils import loglogistic_activation, logistic_nll_loss, concordance_index, integrated_brier_score, logistic_survival_fn_gen
+from util.utils import loglogistic_activation, logistic_nll_loss, concordance_index, integrated_brier_score, \
+    logistic_survival_fn_gen
 
 
-def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
-                    data_loader: Iterable, optimizer: torch.optim.Optimizer,
-                    device: torch.device, epoch: int, loss_scaler, max_norm: float = 0,
+def train_one_epoch(model: torch.nn.Module, data_loader: Iterable, optimizer: torch.optim.Optimizer,
+                    device: torch.device, epoch: int, loss_scaler, max_norm: float = None,
                     log_writer=None, args=None):
     model.train(True)
     metric_logger = misc.MetricLogger(delimiter="  ")
@@ -36,14 +33,14 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     print_freq = 20
 
     accum_iter = args.accum_iter
+    use_cuda = device.type == 'cuda'  # mixed precision only on GPU; CPU runs in fp32
 
     optimizer.zero_grad()
 
     if log_writer is not None:
         print('log_dir: {}'.format(log_writer.log_dir))
 
-    
-    for data_iter_step, (samples, tte, events) in enumerate(metric_logger.log_every(data_loader, print_freq, header)):
+    for data_iter_step, (samples, tte, events, _) in enumerate(metric_logger.log_every(data_loader, print_freq, header)):
 
         # we use a per iteration (instead of per epoch) lr scheduler
         if data_iter_step % accum_iter == 0:
@@ -53,10 +50,11 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
         tte = tte.to(device, non_blocking=True)
         events = events.to(device, non_blocking=True)
 
-        with torch.cuda.amp.autocast():
+        with torch.cuda.amp.autocast(enabled=use_cuda):
             outputs = model(samples)
-            mu, log_sigma = loglogistic_activation(outputs)
-            loss = logistic_nll_loss(mu, log_sigma, tte, events)
+        # survival head and loss in full precision
+        mu, log_sigma = loglogistic_activation(outputs.float())
+        loss = logistic_nll_loss(mu, log_sigma, tte, events)
 
         loss_value = loss.item()
 
@@ -71,13 +69,12 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
         if (data_iter_step + 1) % accum_iter == 0:
             optimizer.zero_grad()
 
-        torch.cuda.synchronize()
+        if use_cuda:
+            torch.cuda.synchronize()
 
         metric_logger.update(loss=loss_value)
-        min_lr = 10.
         max_lr = 0.
         for group in optimizer.param_groups:
-            min_lr = min(min_lr, group["lr"])
             max_lr = max(max_lr, group["lr"])
 
         metric_logger.update(lr=max_lr)
@@ -98,49 +95,73 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
 
 
 @torch.no_grad()
-def evaluate(data_loader, model, device, args, mode='test', eval_times=None):
+def evaluate(data_loader, model, device, args, eval_times, mode='val'):
+    """
+    Evaluate in full precision (fp32, no autocast).
 
+    :param eval_times: truncation times tau (same unit as tte, e.g. years). C-index and IBS are reported
+                       for each tau; the first one is used as the main score for model selection.
+    :return: dict with per-tau metrics, plus 'c-index_scores' / 'ibs_scores' for the first tau and 'loss'
+    """
     metric_logger = misc.MetricLogger(delimiter="  ")
-    header = 'Test:'
-    
-    # switch to evaluation mode
+    header = 'Test ({}):'.format(mode)
+
     model.eval()
 
-    t_list, e_list, m_list, s_list =[], [], [], []
-    for images, tte, events  in metric_logger.log_every(data_loader, 10, header):
+    idx_list, t_list, e_list, m_list, s_list = [], [], [], [], []
+    loss_sum, n_seen = 0., 0
+    for images, tte, events, idx in metric_logger.log_every(data_loader, 10, header):
         images = images.to(device, non_blocking=True)
         tte = tte.to(device, non_blocking=True)
         events = events.to(device, non_blocking=True)
 
-        # compute output
-        with torch.cuda.amp.autocast():
-            output = model(images)
-            mu, log_sigma = loglogistic_activation(output)
-            sigma = torch.exp(log_sigma)
-
-            t_list.append(tte)
-            e_list.append(events)
-            m_list.append(mu)
-            s_list.append(sigma)
+        output = model(images).float()
+        mu, log_sigma = loglogistic_activation(output)
+        loss = logistic_nll_loss(mu, log_sigma, tte, events)
 
         batch_size = images.shape[0]
-        metric_logger.update(loss=0)
+        loss_sum += loss.item() * batch_size
+        n_seen += batch_size
+        metric_logger.update(loss=loss.item())
 
-    m_np = torch.cat(m_list,dim=0).cpu().numpy()
-    s_np = torch.cat(s_list,dim=0).cpu().numpy()
-    e_np = torch.cat(e_list,dim=0).cpu().numpy()
-    t_np = torch.cat(t_list,dim=0).cpu().numpy()
+        idx_list.append(idx.cpu())
+        t_list.append(tte.cpu())
+        e_list.append(events.cpu())
+        m_list.append(mu.cpu())
+        s_list.append(torch.exp(log_sigma).cpu())
 
-    if eval_times is None:
-        eval_times = np.quantile(t_np, [0.75])
+    idx_np = torch.cat(idx_list).numpy()
+    t_np = torch.cat(t_list).double().numpy()
+    e_np = torch.cat(e_list).double().numpy()
+    m_np = torch.cat(m_list).double().numpy()
+    s_np = torch.cat(s_list).double().numpy()
 
-    c_index_scores, ibs_scores = [], []
+    # with --dist_eval each process only sees a shard: gather everything and drop the
+    # duplicated samples added by DistributedSampler padding
+    if misc.get_world_size() > 1 and getattr(args, 'dist_eval', False):
+        gathered = misc.all_gather_object((idx_np, t_np, e_np, m_np, s_np, loss_sum, n_seen))
+        idx_np = np.concatenate([g[0] for g in gathered])
+        t_np = np.concatenate([g[1] for g in gathered])
+        e_np = np.concatenate([g[2] for g in gathered])
+        m_np = np.concatenate([g[3] for g in gathered])
+        s_np = np.concatenate([g[4] for g in gathered])
+        loss_sum = sum(g[5] for g in gathered)
+        n_seen = sum(g[6] for g in gathered)
+        _, first = np.unique(idx_np, return_index=True)
+        t_np, e_np, m_np, s_np = t_np[first], e_np[first], m_np[first], s_np[first]
+
+    stats = {'loss': loss_sum / max(n_seen, 1), 'n_samples': int(len(t_np))}
+    survival_fn = logistic_survival_fn_gen(m_np, s_np)
     for i, eval_time in enumerate(eval_times):
-        c_index_scores.append(concordance_index(eval_time, t_np, m_np ,e_np))
-        ibs_scores.append(integrated_brier_score(logistic_survival_fn_gen(m_np, s_np), t_np, e_np, t_max=eval_time))
-        print('* c-index {c_index:.3f} ibs {ibs:.3f} at year {eval_time:.2f}'
-            .format(c_index=c_index_scores[i], ibs=ibs_scores[i], eval_time=eval_times[i]))
-    # gather the stats from all processes
-    metric_logger.synchronize_between_processes()
+        c_index = concordance_index(eval_time, t_np, m_np, e_np)
+        ibs = integrated_brier_score(survival_fn, t_np, e_np, t_max=eval_time)
+        print('* [{mode}] c-index {c:.4f}  ibs {ibs:.4f}  at tau = {t:g} years'.format(
+            mode=mode, c=c_index, ibs=ibs, t=eval_time))
+        stats['c-index@{:g}'.format(eval_time)] = c_index
+        stats['ibs@{:g}'.format(eval_time)] = ibs
+        if i == 0:
+            stats['c-index_scores'] = c_index
+            stats['ibs_scores'] = ibs
+            stats['eval_times'] = float(eval_time)
 
-    return  {"c-index_scores":c_index_scores[-1], "ibs_scores":ibs_scores[-1], 'eval_times': eval_times[-1], 'loss':metric_logger.meters['loss'].global_avg}
+    return stats

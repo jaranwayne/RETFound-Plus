@@ -1,1 +1,9 @@
 .vscode/
+__pycache__/
+*.pyc
+output_dir/
+
+# pre-trained / fine-tuned weights and data
+*.pth
+*.pt
+data_path/

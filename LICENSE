@@ -1,0 +1,30 @@
+Attribution-NonCommercial 4.0 International (CC BY-NC 4.0)
+
+Copyright (c) 2026 The RETFound Plus Authors
+
+The code and the pre-trained model weights in this repository are licensed under the
+Creative Commons Attribution-NonCommercial 4.0 International Public License, the same
+license as RETFound (https://github.com/rmaphoh/RETFound).
+
+You are free to share and adapt this material for non-commercial purposes, provided that
+you give appropriate credit (cite the paper below), provide a link to the license, and
+indicate if changes were made. Commercial use is not permitted.
+
+The full legal code of the license is available at:
+https://creativecommons.org/licenses/by-nc/4.0/legalcode
+
+Please cite:
+Wang, Z. et al. Time and person sensitive foundation model for disease prediction and
+risk stratification. npj Digital Medicine 9, 444 (2026).
+https://doi.org/10.1038/s41746-026-02524-6
+
+-------------------------------------------------------------------------------
+Third-party code
+-------------------------------------------------------------------------------
+- main_finetune.py, engine_finetune.py, util/misc.py, util/lr_decay.py, util/lr_sched.py,
+  util/pos_embed.py and models/models_vit_RETFound.py are adapted from MAE
+  (https://github.com/facebookresearch/mae, Copyright (c) Meta Platforms, Inc. and affiliates,
+  CC BY-NC 4.0) and RETFound (https://github.com/rmaphoh/RETFound, CC BY-NC 4.0).
+- models/vision_transformer.py is adapted from timm
+  (https://github.com/huggingface/pytorch-image-models, Copyright 2020 Ross Wightman,
+  Apache License 2.0).

@@ -18,7 +18,7 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from torch import inf
+from math import inf
 
 
 class SmoothedValue(object):
@@ -164,7 +164,7 @@ class MetricLogger(object):
         total_time = time.time() - start_time
         total_time_str = str(datetime.timedelta(seconds=int(total_time)))
         print('{} Total time: {} ({:.4f} s / it)'.format(
-            header, total_time_str, total_time / len(iterable)))
+            header, total_time_str, total_time / max(len(iterable), 1)))
 
 
 def setup_for_distributed(is_master):
@@ -206,6 +206,14 @@ def get_rank():
 
 def is_main_process():
     return get_rank() == 0
+
+
+def torch_load(path, map_location='cpu'):
+    """torch.load that also works with PyTorch >= 2.6, where weights_only defaults to True."""
+    try:
+        return torch.load(path, map_location=map_location, weights_only=False)
+    except TypeError:  # PyTorch < 1.13 has no weights_only argument
+        return torch.load(path, map_location=map_location)
 
 
 def save_on_master(*args, **kwargs):
@@ -251,8 +259,13 @@ def init_distributed_mode(args):
 class NativeScalerWithGradNormCount:
     state_dict_key = "amp_scaler"
 
-    def __init__(self):
-        self._scaler = torch.cuda.amp.GradScaler()
+    def __init__(self, enabled=None):
+        # Gradient scaling is only valid when the model runs on CUDA. Decide from the device that is actually
+        # used, not from torch.cuda.is_available(): with --device cpu on a GPU machine an enabled scaler
+        # fails in PyTorch 1.9 (GradScaler.scale asserts that the loss is a CUDA tensor).
+        if enabled is None:
+            enabled = torch.cuda.is_available()
+        self._scaler = torch.cuda.amp.GradScaler(enabled=enabled)
 
     def __call__(self, loss, optimizer, clip_grad=None, parameters=None, create_graph=False, update_grad=True):
         self._scaler.scale(loss).backward(create_graph=create_graph)
@@ -292,71 +305,58 @@ def get_grad_norm_(parameters, norm_type: float = 2.0) -> torch.Tensor:
     return total_norm
 
 
-def save_model(args, epoch, model, model_without_ddp, optimizer, loss_scaler, mode):
-    output_dir = Path(args.output_dir)
-    epoch_name = str(epoch)
-    os.makedirs(os.path.join(args.output_dir, args.task), exist_ok=True)
-    if loss_scaler is not None:
-        if mode == 'best':
-            checkpoint_paths = [os.path.join(args.output_dir, args.task, 'checkpoint-best.pth')]
-        else:
-            checkpoint_paths = [os.path.join(args.output_dir, args.task, 'checkpoint-latest.pth')]
-        for checkpoint_path in checkpoint_paths:
-            if mode == 'best':
-                to_save = {
-                    'model': model_without_ddp.state_dict(),
-                    'epoch': epoch,
-                    'args': args, }
-            else:
-                if epoch == args.epochs - 1:
-                    to_save = {
-                        'model': model_without_ddp.state_dict(),
-                        'args': args, }
-                else:
-                    to_save = {
-                        'model': model_without_ddp.state_dict(),
-                        'optimizer': optimizer.state_dict(),
-                        'epoch': epoch,
-                        'scaler': loss_scaler.state_dict(),
-                        'args': args,
-                    }
-
-            save_on_master(to_save, checkpoint_path)
+def save_model(args, epoch, model_without_ddp, optimizer, loss_scaler, mode, best_score=None, best_epoch=None):
+    """
+    mode == 'best'  : weights of the best epoch (selected on the validation set) -> checkpoint-best.pth
+    mode == 'latest': full training state for --resume                          -> checkpoint-latest.pth
+    """
+    task_dir = os.path.join(args.output_dir, args.task)
+    os.makedirs(task_dir, exist_ok=True)
+    to_save = {
+        'model': model_without_ddp.state_dict(),
+        'epoch': epoch,
+        'best_score': best_score,
+        'best_epoch': best_epoch,
+        'args': args,
+    }
+    if mode == 'best':
+        checkpoint_path = os.path.join(task_dir, 'checkpoint-best.pth')
     else:
-        if mode == 'best':
-            to_save = {
-                'model': model_without_ddp.state_dict(),
-                'epoch': epoch, }
-            torch.save(to_save, os.path.join(args.output_dir, args.task, "checkpoint-best.pth"))
-        else:
-            if epoch == args.epochs - 1:
-                to_save = {
-                    'model': model_without_ddp.state_dict(), }
-            else:
-                to_save = {
-                    'model': model_without_ddp.state_dict(),
-                    'optimizer': optimizer.state_dict(),
-                    'epoch': epoch,
-                    'args': args,
-                }
-            torch.save(to_save, os.path.join(args.output_dir, args.task, "checkpoint-latest.pth"))
+        checkpoint_path = os.path.join(task_dir, 'checkpoint-latest.pth')
+        to_save['optimizer'] = optimizer.state_dict()
+        if loss_scaler is not None:
+            to_save['scaler'] = loss_scaler.state_dict()
+    save_on_master(to_save, checkpoint_path)
 
 
 def load_model(args, model_without_ddp, optimizer, loss_scaler):
-    if args.resume:
-        if args.resume.startswith('https'):
-            checkpoint = torch.hub.load_state_dict_from_url(
-                args.resume, map_location='cpu', check_hash=True)
-        else:
-            checkpoint = torch.load(args.resume, map_location='cpu')
-        model_without_ddp.load_state_dict(checkpoint['model'])
-        print("Resume checkpoint %s" % args.resume)
-        if 'optimizer' in checkpoint and 'epoch' in checkpoint and not (hasattr(args, 'eval') and args.eval):
-            optimizer.load_state_dict(checkpoint['optimizer'])
-            args.start_epoch = checkpoint['epoch'] + 1
-            if 'scaler' in checkpoint:
-                loss_scaler.load_state_dict(checkpoint['scaler'])
-            print("With optim & sched!")
+    """Load a fine-tuned checkpoint (--resume). Returns (best_score, best_epoch) stored in it, if any."""
+    if not args.resume:
+        return None, None
+    if args.resume.startswith('https'):
+        checkpoint = torch.hub.load_state_dict_from_url(
+            args.resume, map_location='cpu', check_hash=True)
+    else:
+        checkpoint = torch_load(args.resume, map_location='cpu')
+    model_without_ddp.load_state_dict(checkpoint['model'])
+    print("Resume checkpoint %s" % args.resume)
+    if 'optimizer' in checkpoint and 'epoch' in checkpoint and not (hasattr(args, 'eval') and args.eval):
+        optimizer.load_state_dict(checkpoint['optimizer'])
+        args.start_epoch = checkpoint['epoch'] + 1
+        if 'scaler' in checkpoint and loss_scaler is not None:
+            loss_scaler.load_state_dict(checkpoint['scaler'])
+        print("With optim & sched! Continue from epoch %d" % args.start_epoch)
+    return checkpoint.get('best_score', None), checkpoint.get('best_epoch', None)
+
+
+def all_gather_object(obj):
+    """Gather a picklable python object from every process (returns a list ordered by rank)."""
+    world_size = get_world_size()
+    if world_size == 1:
+        return [obj]
+    output = [None for _ in range(world_size)]
+    dist.all_gather_object(output, obj)
+    return output
 
 
 def all_reduce_mean(x):
